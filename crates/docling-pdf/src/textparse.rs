@@ -373,6 +373,8 @@ fn parse_font(doc: &Document, name: &[u8], fdict: &Dictionary) -> Font {
         for value in to_unicode.values_mut() {
             if let Some(ch) = crate::symbol_fonts::fold_private_use(face, value) {
                 *value = ch.to_string();
+            } else if let Some(ch) = symbol_latin_letter(face, value) {
+                *value = ch.to_string();
             }
         }
     }
@@ -3966,6 +3968,25 @@ fn implied_standard_encoding(doc: &Document, fdict: &Dictionary) -> bool {
     type1 && !symbolic
 }
 
+/// A Symbol font's `ToUnicode` entry that names a single ASCII letter: Symbol
+/// has no Latin letters, so the producer labelled a Greek glyph by its code
+/// (office exports embedding Symbol as a CID font map its µ glyph to
+/// U+006D and Ω to U+0057, so "µs" read "ms" and "150 Ω" "150 W"; poppler
+/// reads them the same way). The glyph Symbol's own encoding draws at that
+/// letter's code is the text. ZapfDingbats is left alone: its letters are
+/// dingbats, never units.
+fn symbol_latin_letter(face: crate::symbol_fonts::SymbolFace, value: &str) -> Option<char> {
+    if face != crate::symbol_fonts::SymbolFace::Symbol {
+        return None;
+    }
+    let mut chars = value.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() || !c.is_ascii_alphabetic() {
+        return None;
+    }
+    crate::symbol_fonts::face_text(face, c as u8)
+}
+
 /// The fixed built-in encodings of the standard TeX math fonts (TeXbook
 /// Appendix F), keyed off the base font name: `CMSY*` (symbols; `CMBSY` is its
 /// bold) and `CMMI*` (math italic). These fonts ship no PDF `/Encoding` and no
@@ -5322,6 +5343,60 @@ mod base14_fonts {
         );
         out.extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
         out
+    }
+
+    /// A non-embedded `/Symbol` with no `/Encoding` and no `/Widths` (ad813's
+    /// font dict): Symbol's own encoding and AFM advances, not WinAnsi with
+    /// zero widths — `m` is µ and `W` is Ω, the codepoints poppler emits.
+    #[test]
+    fn symbol_font_uses_its_builtin_encoding_and_widths() {
+        let symbol = b"<</Type/Font/Subtype/Type1/Name/F13/BaseFont/Symbol>>";
+        // µ ± ° Ω ≤ ≥, as Symbol codes: m 0xB1 0xB0 W 0xA3 0xB3.
+        let cs = cells(&pdf_with_font(symbol, b"m\xB1\xB0W\xA3\xB3"));
+        let text: String = cs.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(text, "\u{00B5}\u{00B1}\u{00B0}\u{2126}\u{2264}\u{2265}");
+        assert!(cs.iter().all(|c| c.r > c.l), "zero-width cells: {cs:?}");
+
+        // ZapfDingbats: 0x6C is the filled circle (a71), 0x33 the check mark.
+        let zapf = b"<</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats>>";
+        let cs = cells(&pdf_with_font(zapf, b"l3"));
+        let text: String = cs.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(text, "\u{25CF}\u{2713}");
+        assert!(cs.iter().all(|c| c.r > c.l), "zero-width cells: {cs:?}");
+    }
+
+    /// A Symbol font whose `ToUnicode` names the Latin letter at each code:
+    /// ap3441l's embedded Symbol maps its µ glyph to U+006D, so the page's
+    /// "µs" read "ms" (in poppler too). Symbol has no Latin letters, so the
+    /// letter goes back through Symbol's own encoding; a Latin font with the
+    /// same CMap keeps its letters.
+    #[test]
+    fn a_symbol_font_tounicode_naming_latin_letters_decodes_as_symbol() {
+        let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+            1 begincodespacerange <00> <FF> endcodespacerange\n\
+            2 beginbfchar <6D> <006D> <57> <0057> endbfchar\n\
+            endcmap CMapName currentdict /CMap defineresource pop end end";
+        let stream = [
+            format!("<</Length {}>>stream\n", cmap.len()).as_bytes(),
+            cmap.as_slice(),
+            b"\nendstream",
+        ]
+        .concat();
+        let content = b"BT /F1 12 Tf 72 700 Td (mW) Tj ET\n";
+        let text = |font: &[u8]| -> String {
+            cells(&pdf_with_fonts(&[font, &stream], content))
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect()
+        };
+        assert_eq!(
+            text(b"<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+Symbol/ToUnicode 6 0 R>>"),
+            "\u{00B5}\u{2126}"
+        );
+        assert_eq!(
+            text(b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 6 0 R>>"),
+            "mW"
+        );
     }
 
     /// The parsed cells of the only page.
@@ -7334,5 +7409,135 @@ mod cid_collections {
             super::codes(&font, &[0xd8, 0x42, 0xdf, 0xb7]),
             vec![0xd842, 0xdfb7]
         );
+    }
+}
+
+/// A `/Differences` array can name a glyph directly by its Adobe Glyph List
+/// name -- `ring`, `breve`, `caron`, an accented Latin letter -- regardless of
+/// the font's *base* encoding. `glyph_name_to_char()` only covered a small
+/// hand-picked subset of the AGL (ASCII, Greek, math operators and, later, the
+/// Latin letters of `AGL_LATIN` -- but not the spacing diacritics); any name outside that subset resolved to `None` and the
+/// glyph was silently dropped from the text while its advance still consumed
+/// layout space. These tests cover undefined *names* in a `/Differences`
+/// override, independent of base encoding.
+///
+/// The motivating case: a WinAnsiEncoding-based Type1 font whose
+/// `/Differences` array is exactly the classic Distiller/Acrobat subsetting
+/// block `19/Lslash/lslash/minus/fraction/breve/caron/dotlessi/dotaccent
+/// /hungarumlaut/ogonek/ring/fi/fl` (codes 19-31) -- a real vendor datasheet's
+/// "Average TC of Input" row prints `µV/˚C` (micro sign, V, slash, ring above,
+/// C) using code 29 (`ring`) for the degree-like accent; docling read it as
+/// `µV/ C`, poppler's `pdftotext` as `µV/˚C`.
+#[cfg(test)]
+mod differences_glyph_names {
+    /// A one-page PDF: a Type1 font with `/BaseEncoding /WinAnsiEncoding` plus
+    /// the real Distiller `/Differences` block (codes 19-31), and a single
+    /// `Tj` string of raw (unescaped) codes.
+    fn pdf_with_differences_string(raw_string_bytes: &[u8]) -> Vec<u8> {
+        let fontdict = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica\
+            /Encoding<</Type/Encoding/BaseEncoding/WinAnsiEncoding\
+            /Differences[19/Lslash/lslash/minus/fraction/breve/caron\
+            /dotlessi/dotaccent/hungarumlaut/ogonek/ring/fi/fl]>>>>"
+            .to_vec();
+        let mut content = b"BT /F1 12 Tf 72 700 Td (".to_vec();
+        content.extend_from_slice(raw_string_bytes);
+        content.extend_from_slice(b") Tj ET\n");
+        let stream = format!("<</Length {}>>stream\n", content.len()).into_bytes();
+        let objs: Vec<Vec<u8>> = vec![
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R\
+               /Resources<</Font<</F1 5 0 R>>>>>>"
+                .to_vec(),
+            [stream.as_slice(), content.as_slice(), b"endstream"].concat(),
+            fontdict,
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj", i + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"endobj\n");
+        }
+        let xref_at = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", objs.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer<</Size {}/Root 1 0 R>>\n", objs.len() + 1).as_bytes(),
+        );
+        out.extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    fn decoded_text(pdf: &[u8]) -> String {
+        super::pdf_textlines(pdf)
+            .into_iter()
+            .flat_map(|(_, _, cells)| cells)
+            .map(|c| c.text)
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    /// Code 29, named `ring` in the `/Differences` array, must decode to
+    /// U+02DA RING ABOVE, not vanish.
+    #[test]
+    fn ring_glyph_name_is_not_dropped() {
+        let pdf = pdf_with_differences_string(&[29]);
+        let text = decoded_text(&pdf);
+        assert_eq!(
+            text, "\u{02DA}",
+            "code 29 (/ring) must decode, got {text:?}"
+        );
+    }
+
+    /// Code 23, named `breve`, must decode to U+02D8 BREVE.
+    #[test]
+    fn breve_glyph_name_is_not_dropped() {
+        let pdf = pdf_with_differences_string(&[23]);
+        let text = decoded_text(&pdf);
+        assert_eq!(
+            text, "\u{02D8}",
+            "code 23 (/breve) must decode, got {text:?}"
+        );
+    }
+
+    /// Code 24, named `caron`, must decode to U+02C7 CARON.
+    #[test]
+    fn caron_glyph_name_is_not_dropped() {
+        let pdf = pdf_with_differences_string(&[24]);
+        let text = decoded_text(&pdf);
+        assert_eq!(
+            text, "\u{02C7}",
+            "code 24 (/caron) must decode, got {text:?}"
+        );
+    }
+
+    /// The rest of the block (`Lslash lslash dotlessi dotaccent hungarumlaut
+    /// ogonek`) must resolve too, not just the three names the motivating bug
+    /// report named.
+    #[test]
+    fn rest_of_distiller_block_is_not_dropped() {
+        let pdf = pdf_with_differences_string(&[19, 20, 25, 26, 27, 28]);
+        let text = decoded_text(&pdf);
+        assert_eq!(
+            text, "\u{0141}\u{0142}\u{0131}\u{02D9}\u{02DD}\u{02DB}",
+            "got {text:?}"
+        );
+    }
+
+    /// The real reproducer: a WinAnsiEncoding font whose text run is micro
+    /// sign (native WinAnsi 0xB5), `V`, `/`, code 29 (`/ring`), `C` -- must
+    /// decode to `µV/˚C` whole, not collapse to `µV/ C` with the ring glyph
+    /// silently eaten.
+    #[test]
+    fn microvolts_per_degree_c_survives_whole_via_differences_name() {
+        let raw: Vec<u8> = vec![0xB5, b'V', b'/', 29, b'C'];
+        let pdf = pdf_with_differences_string(&raw);
+        let text = decoded_text(&pdf);
+        assert_eq!(text, "\u{00B5}V/\u{02DA}C", "got {text:?}");
     }
 }
